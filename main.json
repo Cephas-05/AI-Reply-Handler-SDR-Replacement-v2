@@ -1,0 +1,362 @@
+{
+  "name": "AI Reply Handler — SDR Replacement v2",
+  "nodes": [
+    {
+      "id": "node_sticky_setup",
+      "name": "SETUP INSTRUCTIONS",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [200, 80],
+      "parameters": {
+        "content": "## AI Reply Handler — Setup Checklist\n\n**Before activating this workflow:**\n\n1. **Gmail Trigger** → Connect your Gmail OAuth2 account\n2. **Google Gemini Flash** → Add your Google AI Studio API key (free at aistudio.google.com)\n3. **Send Booking Reply** → Replace `[YOUR CALENDAR LINK]` and `[YOUR NAME]`\n4. **Send Follow-up** → Replace `[YOUR NAME]`\n5. **Slack Priority Alert** → Replace `YOUR_SLACK_CHANNEL_ID` with your actual channel ID\n\n**Test before going live:**\nSend yourself a test reply saying 'yes, interested' from a different email. Run manually. Confirm Gemini classifies it as 'interested' and the booking email fires.\n\n**Not Relevant path** ends with no action by design — those replies are silently ignored. Add a Gmail 'Modify Labels' node after output 2 if you want to auto-archive them.",
+        "height": 300,
+        "width": 500,
+        "color": 4
+      }
+    },
+    {
+      "id": "node_gmail_trigger",
+      "name": "Gmail Trigger",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [200, 440],
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {
+          "labelIds": ["INBOX"],
+          "readStatus": "unread"
+        },
+        "options": {}
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "1",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "node_gemini_model",
+      "name": "Google Gemini Flash",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [440, 620],
+      "parameters": {
+        "modelName": "models/gemini-2.0-flash",
+        "options": {
+          "temperature": 0.1,
+          "maxOutputTokens": 300
+        }
+      },
+      "credentials": {
+        "googlePalmApi": {
+          "id": "2",
+          "name": "Google Gemini API"
+        }
+      }
+    },
+    {
+      "id": "node_llm_chain",
+      "name": "Classify Reply Intent",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [440, 440],
+      "parameters": {
+        "prompt": "You are a B2B sales reply classifier for cold outbound email sequences.\n\nYour job is to read an email reply and classify the sender's intent into exactly one of four categories.\n\nCATEGORIES:\n- interested: The prospect wants to learn more, is open to a call, asks about pricing, asks for more info, or expresses any form of genuine interest in moving forward.\n- not_now: The prospect acknowledges the message but timing is wrong. Examples: reach me next quarter, not looking right now, check back in a few months, currently in a contract, budget is frozen.\n- not_relevant: The prospect is not a fit or wants to opt out. Examples: unsubscribe, remove me, wrong person, we do not need this, not interested at all, please do not contact me again.\n- needs_human: The reply requires nuanced human judgment. Examples: angry or aggressive tone, legal threats, complex technical questions, referrals to another decision maker, or anything that does not fit the above categories cleanly.\n\nRULES:\n1. If in doubt between interested and not_now, choose not_now.\n2. If in doubt between not_relevant and needs_human, choose needs_human.\n3. Never return any text outside the JSON object. No markdown. No explanation.\n4. Always try to extract the sender first name from the From field.\n5. The sender_email must be a valid email address extracted from the From field.\n\nEMAIL DATA:\nFrom: {{ $json.from }}\nSubject: {{ $json.subject }}\nEmail content: {{ $json.snippet }}\n\nRespond ONLY with this exact JSON structure, nothing else:\n{\"intent\": \"interested\", \"reason\": \"one sentence explaining the classification\", \"sender_name\": \"first name only or Unknown\", \"sender_email\": \"extracted email address\"}"
+      }
+    },
+    {
+      "id": "node_code_parser",
+      "name": "Parse Intent JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 440],
+      "parameters": {
+        "jsCode": "// Get raw text from Gemini response\nconst rawText = $input.first().json.text || '';\n\n// Strip markdown code fences Gemini sometimes adds\nconst cleaned = rawText\n  .replace(/```json\\n?/gi, '')\n  .replace(/```\\n?/gi, '')\n  .trim();\n\n// Parse the JSON response\nlet parsed;\ntry {\n  parsed = JSON.parse(cleaned);\n} catch (e) {\n  // Parsing failed — send to human review\n  parsed = {\n    intent: 'needs_human',\n    reason: 'AI response could not be parsed — review manually',\n    sender_name: 'Unknown',\n    sender_email: ''\n  };\n}\n\n// Extract email from Gmail's \"Name <email@domain.com>\" format\nconst fromRaw = $('Gmail Trigger').first().json.from || '';\nconst emailMatch = fromRaw.match(/<([^>]+)>/);\nconst extractedEmail = emailMatch ? emailMatch[1] : fromRaw.trim();\n\n// Extract first name from \"Name <email@domain.com>\" format\nconst nameMatch = fromRaw.match(/^([^<,]+)/);\nconst firstName = nameMatch ? nameMatch[1].trim().split(' ')[0] : 'there';\n\n// Validate intent is one of the four allowed values\nconst validIntents = ['interested', 'not_now', 'not_relevant', 'needs_human'];\nconst safeIntent = validIntents.includes(parsed.intent) ? parsed.intent : 'needs_human';\n\n// Build clean output object\nreturn [{\n  json: {\n    intent: safeIntent,\n    reason: parsed.reason || 'No reason provided',\n    sender_name: (parsed.sender_name && parsed.sender_name !== 'Unknown')\n      ? parsed.sender_name\n      : firstName,\n    sender_email: parsed.sender_email || extractedEmail,\n    thread_id: $('Gmail Trigger').first().json.threadId || '',\n    message_id: $('Gmail Trigger').first().json.id || '',\n    original_subject: $('Gmail Trigger').first().json.subject || '(no subject)',\n    original_snippet: $('Gmail Trigger').first().json.snippet || '',\n    original_from: fromRaw\n  }\n}];"
+      }
+    },
+    {
+      "id": "node_switch",
+      "name": "Route by Intent",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [920, 440],
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "interested",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Interested"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "not_now",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Not Now"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "not_relevant",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Not Relevant"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "typeValidation": "loose"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "needs_human",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Needs Human"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node_gmail_booking",
+      "name": "Send Booking Reply",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [1160, 300],
+      "parameters": {
+        "operation": "send",
+        "sendTo": "={{ $json.sender_email }}",
+        "subject": "=Re: {{ $json.original_subject }}",
+        "emailType": "text",
+        "message": "=Hey {{ $json.sender_name }},\n\nThanks for getting back to me.\n\nHere's my calendar — grab whatever slot works for you:\n[YOUR CALENDAR LINK]\n\nLooking forward to it.\n\n[YOUR NAME]",
+        "options": {
+          "threadId": "={{ $json.thread_id }}"
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "1",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "node_wait",
+      "name": "Wait 7 Days",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1160, 480],
+      "parameters": {
+        "resume": "timeInterval",
+        "amount": 7,
+        "unit": "days"
+      }
+    },
+    {
+      "id": "node_gmail_followup",
+      "name": "Send Follow-up",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [1400, 480],
+      "parameters": {
+        "operation": "send",
+        "sendTo": "={{ $('Parse Intent JSON').first().json.sender_email }}",
+        "subject": "=Re: {{ $('Parse Intent JSON').first().json.original_subject }}",
+        "emailType": "text",
+        "message": "=Hey {{ $('Parse Intent JSON').first().json.sender_name }},\n\nCircling back on this — if the timing has shifted and pipeline is a priority, happy to reconnect.\n\nWorth a 20-minute call?\n\n[YOUR NAME]",
+        "options": {
+          "threadId": "={{ $('Parse Intent JSON').first().json.thread_id }}"
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "1",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "node_slack",
+      "name": "Slack Priority Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1160, 660],
+      "parameters": {
+        "operation": "message",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "YOUR_SLACK_CHANNEL_ID",
+          "mode": "id"
+        },
+        "text": "=\ud83d\udea8 *Reply needs your attention*\n\n*From:* {{ $json.sender_name }} ({{ $json.sender_email }})\n*Flagged because:* {{ $json.reason }}\n\n*Email preview:*\n{{ $json.original_snippet }}\n\n\ud83d\udc49 Review and reply manually in Gmail.",
+        "otherOptions": {
+          "mrkdwn": true
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "3",
+          "name": "Slack API"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Gmail Trigger": {
+      "main": [
+        [
+          {
+            "node": "Classify Reply Intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Flash": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Classify Reply Intent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Reply Intent": {
+      "main": [
+        [
+          {
+            "node": "Parse Intent JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Intent JSON": {
+      "main": [
+        [
+          {
+            "node": "Route by Intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Intent": {
+      "main": [
+        [
+          {
+            "node": "Send Booking Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait 7 Days",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [],
+        [
+          {
+            "node": "Slack Priority Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 7 Days": {
+      "main": [
+        [
+          {
+            "node": "Send Follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": ""
+  },
+  "id": "",
+  "tags": []
+}
